@@ -72,6 +72,31 @@ body {
     display: none;
 }
 
+/* Diagnostic panel is disabled by default. */
+
+#diagnostics {
+    position: absolute;
+    top: 65px;
+    left: 50%;
+    transform: translateX(-50%);
+
+    max-width: 95%;
+    padding: 8px 12px;
+
+    background: rgba(0, 0, 0, 0.85);
+    color: #FFFFFF;
+
+    font-size: 12px;
+    font-family: monospace;
+    line-height: 1.5;
+
+    border-radius: 6px;
+    text-align: center;
+
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
 </style>
 
 </head>
@@ -82,31 +107,43 @@ body {
 
     <span id="time"></span>
 
-    <span class="divider"
+    <span class="divider hidden"
           id="divider1">|</span>
 
     <span id="temperature"></span>
 
-    <span class="divider"
+    <span class="divider hidden"
           id="divider2">|</span>
 
     <span id="location"></span>
 
 </div>
 
+<div id="diagnostics"
+     class="hidden"
+     aria-live="polite"></div>
+
 <script>
 
 // =====================================
-// DISPLAY CONFIGURATION
+// CONFIGURATION
 // =====================================
 
 const DATA_ENDPOINT =
 "https://tlezqdrorgpbbmbexdui.supabase.co/functions/v1/get-overlay-data";
 
+const REFRESH_INTERVAL = 15000;
+const REQUEST_TIMEOUT = 10000;
+
+// =====================================
+// DEVICE SELECTION
+// =====================================
+
 const parameters =
     new URLSearchParams(window.location.search);
 
-const requestedDevice = parameters.get("device");
+const requestedDevice =
+    parameters.get("device");
 
 const validDevices = [
     "tmobile",
@@ -114,9 +151,15 @@ const validDevices = [
     "samsung"
 ];
 
-const device = validDevices.includes(requestedDevice)
-    ? requestedDevice
-    : null;
+const device =
+    validDevices.includes(requestedDevice)
+        ? requestedDevice
+        : null;
+
+// Diagnostic mode must be requested.
+
+const debugMode =
+    parameters.get("debug") === "1";
 
 // =====================================
 // DISPLAY ELEMENTS
@@ -137,27 +180,31 @@ const divider1 =
 const divider2 =
     document.getElementById("divider2");
 
+const diagnostics =
+    document.getElementById("diagnostics");
+
 // =====================================
-// TIME
+// CURRENT TIME
 // =====================================
 
 function updateClock() {
 
-    const now = new Date();
-
     clockElement.textContent =
-        now.toLocaleTimeString("en-US", {
-            hour: "numeric",
-            minute: "2-digit",
-            hour12: true
-        });
+        new Date().toLocaleTimeString(
+            "en-US",
+            {
+                hour: "numeric",
+                minute: "2-digit",
+                hour12: true
+            }
+        );
 }
 
 // =====================================
-// DISPLAY CONTROLS
+// HIDE PRIVATE DISPLAY DATA
 // =====================================
 
-function showOffline() {
+function hideLocation() {
 
     weatherElement.textContent = "";
     locationElement.textContent = "";
@@ -166,40 +213,90 @@ function showOffline() {
     divider2.classList.add("hidden");
 }
 
-function showOnline(temperature, location) {
+// =====================================
+// SHOW ONLINE INFORMATION
+// =====================================
+
+function showOnline(data) {
 
     weatherElement.textContent =
-        temperature || "Weather unavailable";
+        data.temperature ||
+        "Weather unavailable";
 
     locationElement.textContent =
-        location || "Location unavailable";
+        data.location ||
+        "Location unavailable";
 
     divider1.classList.remove("hidden");
     divider2.classList.remove("hidden");
 }
 
 // =====================================
-// FETCH DISPLAY DATA
+// DIAGNOSTIC INFORMATION
+// =====================================
+
+let lastStatus = "Starting";
+let lastSuccess = null;
+let lastError = "";
+
+function updateDiagnostics() {
+
+    if (!debugMode) {
+        diagnostics.classList.add("hidden");
+        return;
+    }
+
+    diagnostics.classList.remove("hidden");
+
+    const lastUpdated =
+        lastSuccess
+            ? new Date(lastSuccess).toLocaleTimeString()
+            : "None";
+
+    diagnostics.textContent =
+        "Device: " + (device || "Invalid") +
+        " | Status: " + lastStatus +
+        " | Last online: " + lastUpdated +
+        (lastError ? " | Error: " + lastError : "");
+}
+
+// =====================================
+// REQUEST MANAGEMENT
 // =====================================
 
 let requestRunning = false;
 
 async function refreshDisplay() {
 
-    if (requestRunning) return;
+    if (requestRunning) {
+        return;
+    }
 
     if (!device) {
-        showOffline();
+
+        lastStatus = "Invalid device";
+        hideLocation();
+        updateDiagnostics();
         return;
     }
 
     requestRunning = true;
 
+    const controller = new AbortController();
+
+    const timeout = setTimeout(
+        () => controller.abort(),
+        REQUEST_TIMEOUT
+    );
+
     try {
 
         const url = new URL(DATA_ENDPOINT);
 
-        url.searchParams.set("device", device);
+        url.searchParams.set(
+            "device",
+            device
+        );
 
         url.searchParams.set(
             "refresh",
@@ -210,37 +307,68 @@ async function refreshDisplay() {
             url.toString(),
             {
                 method: "GET",
-                cache: "no-store"
+                cache: "no-store",
+                signal: controller.signal
             }
         );
 
         if (!response.ok) {
-            throw new Error("Request failed");
+            throw new Error(
+                "HTTP " + response.status
+            );
         }
 
         const data = await response.json();
 
+        lastStatus =
+            typeof data.status === "string"
+                ? data.status
+                : "Invalid response";
+
+        lastError = "";
+
         if (data.status === "online") {
 
-            showOnline(
-                data.temperature,
-                data.location
-            );
+            showOnline(data);
+            lastSuccess = Date.now();
 
         } else {
 
-            showOffline();
+            // Privacy-first behavior:
+            // never reuse old location data
+            // when the server does not
+            // confirm an online state.
+
+            hideLocation();
 
         }
 
+        updateDiagnostics();
+
     } catch (error) {
 
-        console.error("Display unavailable", error);
+        lastStatus = "Connection error";
 
-        // Privacy-first behavior.
-        showOffline();
+        lastError =
+            error.name === "AbortError"
+                ? "Request timeout"
+                : String(error.message || error);
+
+        console.error(
+            "Display request failed:",
+            error
+        );
+
+        // Never expose stale location
+        // during an unknown connection state.
+
+        hideLocation();
+
+        updateDiagnostics();
 
     } finally {
+
+        clearTimeout(timeout);
 
         requestRunning = false;
 
@@ -248,18 +376,44 @@ async function refreshDisplay() {
 }
 
 // =====================================
-// INITIALIZE
+// START DISPLAY
 // =====================================
 
-showOffline();
+hideLocation();
 
 updateClock();
+updateDiagnostics();
 
 refreshDisplay();
 
-setInterval(updateClock, 10000);
+// Clock refresh every 10 seconds.
 
-setInterval(refreshDisplay, 15000);
+setInterval(
+    updateClock,
+    10000
+);
+
+// Request new display information
+// every 15 seconds.
+
+setInterval(
+    refreshDisplay,
+    REFRESH_INTERVAL
+);
+
+// Refresh when returning to the page.
+
+document.addEventListener(
+    "visibilitychange",
+    () => {
+
+        if (!document.hidden) {
+            updateClock();
+            refreshDisplay();
+        }
+
+    }
+);
 
 </script>
 
